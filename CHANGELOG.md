@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.3.9] - 2026-11-29
+
+### Fixed
+
+- **新 X 前端点击帖子不再被拦截（“更新后还是没用”的主因）**：2026-11 的 x-web 把 `data-testid` 全部去掉了，帖子容器只剩 `<article>`，正文是 `[dir="auto"].whitespace-pre-wrap`。`XAdapter` 原来只认 `article[data-testid="tweet"]`，在新页面上 `parseClick` 永远返回 null，点击照常跳转。现在同时支持新旧 DOM：按「article + status 链接 + 正文/作者节点」识别帖子；作者/正文/引用帖（新前端是嵌套 `article`）都能解析；图片、按钮、非帖子链接仍放行给 X 原生行为
+- **X 改版后阅读器正文空白、评论全部消失**：2026-11 起 X 的 GraphQL 响应换成新 schema——正文/时间/媒体从 `legacy` 挪到 `details`，计数挪到 `counts`，媒体挪到 `media_entities2`，回复关系统一为 `reply_to_results.rest_id`。旧解析只读 `legacy`，导致弹窗里原帖没有文字、媒体丢失、评论数归零。现在把这些字段统一折算回旧的 `legacy` 形状再解析，正文（含 `display_text_range` 裁剪与实体区间）、时间、作者、计数、图片/视频、回复层级全部恢复；旧 schema 响应保持原样兼容
+- **X 换成 Relay（Vite）前端后弹窗直接失败**：新前端不再暴露 `webpackChunk*`，原来的 GraphQL operation 内省拿不到 `queryId`，打开帖子只会报「尚未加载 TweetDetail 操作」。现在首屏直接复用 X 帖子页 SSR 里内嵌的 TweetDetail 原始响应（同源 fetch + 解析 `Result.Ok` 的转义 JSON），并从 dehydrated Relay key 里补出 `queryId` / 变量模板，长贴补全（`TweetResultByRestId`）同样走 SSR 兜底
+- **X 阅读器互动图标丢失（回复/转推/喜欢/收藏/分享）**：新前端的互动按钮改成 `data-engagement-action`，图标是 `<use href="#icon-...">` 引用页面精灵；旧选择器只看 `data-testid`，导致按钮只剩数字、分享按钮整枚被跳过。现在按 `data-engagement-action` 取图标，并把 `<use>` 内联成实际路径，Shadow DOM 里也能正常渲染；取不到按钮时直接用精灵 symbol 兜底
+- **回复框左侧空白头像/昵称**：左下角账号按钮的 `data-testid` 也没了，`currentAccount()` 增加 `aria-label="账号菜单"` 与 `img[alt="@handle"]` 兜底
+- **大尺寸弹窗下，回复卡片的「查看 N 条回复」卡片位置偏右**：原先卡片一律贴着整个右栏的右边缘，大弹窗右栏很宽而回复头部的 💬 入口通常在栏内偏左，卡片会离入口几百像素，看起来像飘到右边；小/中弹窗栏窄所以不明显。现在水平方向优先贴住入口图标的右边缘，并按右栏左右边界夹紧；箭头也随之指回入口
+- **主题采样**：新前端用 `html[data-theme]` 标识亮/暗/微暗，`readXTheme()` 优先读它；正文色采样补上新 DOM 的 `[dir="auto"].whitespace-pre-wrap`
+- **`x-client-transaction-id` 签名函数参数顺序**：兼容新前端的 `(path, method)` 与旧前端的 `(host, path, method)`，避免签名函数存在时把 host 当成路径
+
+### Tests
+
+- 新增 `tests/xBridge.test.mjs`：覆盖 SSR 内嵌响应、Relay `queryId`/变量模板解析与畸形 HTML 的 fail-closed
+- `tests/xModel.test.mjs` 增加新 schema 夹具：正文/作者/计数/时间/媒体/`display_text_range`/实体区间/回复关系
+
 ## [2.3.8] - 2026-11-14
 
 ### Fixed

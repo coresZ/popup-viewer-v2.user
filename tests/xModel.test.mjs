@@ -861,4 +861,113 @@ check('tweetFromCreateResponse：取出新发回复的真实推文', () => {
   assert.equal(tweetFromCreateResponse(null), null);
 });
 
+// ---------- 2026-11 新 schema（details / counts / media_entities2 / reply_to_results） ----------
+
+const newUser = (id, name, handle) => ({
+  result: {
+    __typename: 'User',
+    rest_id: id,
+    core: { name, screen_name: handle },
+    avatar: { image_url: `https://pbs.twimg.com/${handle}_normal.jpg` },
+    profile_bio: { description: '简介' },
+    relationship_counts: { followers: 10, following: 2 },
+    verification: { is_blue_verified: true }
+  }
+});
+
+const newSchemaTweet = (id, { text, replyTo = '', author, media = [], entities = {}, range }) => ({
+  __typename: 'Tweet',
+  rest_id: id,
+  core: { user_results: author },
+  details: {
+    full_text: text,
+    created_at_ms: 1795931428000,
+    display_text_range: range || [0, text.length],
+    hashtag_entities: entities.hashtags || [],
+    cashtag_entities: entities.symbols || []
+  },
+  counts: { reply_count: 3, favorite_count: 4, retweet_count: 1, quote_count: 0, bookmark_count: 2 },
+  legacy: { entities: {}, lang: 'zh' },
+  media_entities2: media,
+  url_entities: entities.urls || [],
+  mention_entities: entities.mentions || [],
+  views: { count: '2082' },
+  ...(replyTo ? { reply_to_results: { rest_id: replyTo } } : {})
+});
+
+const newEntry = (result) => ({ content: { content: { tweet_results: { result } } } });
+
+const newSchemaFixture = {
+  data: {
+    threaded_conversation_with_injections_v2: {
+      instructions: [
+        {
+          entries: [
+            newEntry(
+              newSchemaTweet('100', {
+                text: '@a 正文 https://t.co/X',
+                range: [3, 20],
+                author: newUser('u1', '新作者', 'newauthor'),
+                media: [
+                  {
+                    type: 'photo',
+                    media_url_https: 'https://pbs.twimg.com/media/new.jpg',
+                    original_info: { width: 800, height: 600 },
+                    ext_alt_text: '图'
+                  }
+                ],
+                entities: {
+                  mentions: [{ id_str: 'u0', screen_name: 'a', indices: [0, 2] }],
+                  urls: [{ url: 'https://t.co/X', expanded_url: 'https://example.com/x', display_url: 'example.com/x', indices: [6, 20] }]
+                }
+              })
+            ),
+            newEntry(
+              newSchemaTweet('200', {
+                text: '@a 回复正文',
+                range: [3, 7],
+                replyTo: '100',
+                author: newUser('u2', '回复者', 'replier')
+              })
+            )
+          ]
+        }
+      ]
+    }
+  }
+};
+
+check('新 schema：正文 / 作者 / 计数 / 媒体 / 时间 / 回复关系', () => {
+  const summary = parseThreadSummary(newSchemaFixture, '100');
+  assert.equal(summary.focalFound, true);
+  assert.equal(summary.focal.text, '正文 https://t.co/X');
+  assert.equal(summary.focal.author.name, '新作者');
+  assert.equal(summary.focal.author.handle, 'newauthor');
+  assert.equal(summary.focal.author.verified, true);
+  assert.equal(summary.focal.author.followers, 10);
+  assert.equal(summary.focal.counts.replies, 3);
+  assert.equal(summary.focal.counts.likes, 4);
+  assert.equal(summary.focal.counts.reposts, 1);
+  assert.equal(summary.focal.counts.bookmarks, 2);
+  assert.equal(summary.focal.counts.views, 2082);
+  assert.equal(summary.focal.createdAt, '2026-11-29T05:50:28.000Z');
+  assert.equal(summary.focal.mediaCount, 1);
+  assert.equal(summary.focal.media[0].url, 'https://pbs.twimg.com/media/new.jpg');
+  assert.equal(summary.focal.media[0].width, 800);
+  assert.equal(summary.replyCount, 1);
+  assert.equal(summary.replies[0].id, '200');
+  assert.equal(summary.replies[0].inReplyToId, '100');
+});
+
+check('新 schema：display_text_range 裁掉开头 @提及，url_entities 仍可点', () => {
+  const summary = parseThreadSummary(newSchemaFixture, '100');
+  assert.equal(summary.focal.text.startsWith('@'), false);
+  assert.deepEqual(
+    summary.focal.entities.map((entity) => entity.kind),
+    ['url']
+  );
+  assert.equal(summary.focal.entities[0].start, 3);
+  assert.equal(summary.focal.entities[0].url, 'https://example.com/x');
+});
+
 console.log(`\n${passed} passed${process.exitCode ? ', some failed' : ''}`);

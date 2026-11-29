@@ -16,6 +16,7 @@ const SCROLL_CLOSE_DISTANCE = 24;
  * 定位硬规则：**卡片只在右侧评论栏内活动**，绝不越过中线压到左侧主贴。
  * 因为右栏是滚动容器（绝对定位会被它裁掉并跟着滚），卡片挂在 `.pv-x-reader` 上，
  * 用右栏的 rect 反算位置并夹紧：left ≥ 栏左边 + 8、right ≤ 栏右边 − 8。
+ * 水平方向优先贴住入口图标的右边缘（大弹窗右栏很宽，整栏右对齐会离入口太远）。
  *
  * 垂直方向夹在 getBounds() 给出的区域里（评论列表的可见部分），所以**不会盖住回复框和工具行**。
  *
@@ -71,11 +72,19 @@ export function createCommentCard({
     const width = Math.max(180, Math.min(CARD_WIDTH, paneWidth - CARD_GAP * 2));
     card.style.width = `${Math.round(width)}px`;
 
-    // 水平：右对齐；左边界由栏的左边界兜住 —— 结构上不可能盖到左栏
+    // 水平：优先贴住入口（图标）的右边缘，而不是整栏右对齐。
+    // 大弹窗的右栏很宽，入口通常不在栏的最右侧；整栏右对齐会让卡片离入口很远，
+    // 看起来像“飘到右边去了”（小/中弹窗栏窄，所以不明显）。
+    const paneLeft = bounds.left - rootRect.left;
     const paneRight = bounds.right - rootRect.left;
-    const right = Math.max(rootRect.width - paneRight + CARD_GAP, CARD_GAP);
-    card.style.right = `${Math.round(right)}px`;
-    card.style.left = 'auto';
+    const anchorRectForX = anchorNode && anchorNode.isConnected ? anchorNode.getBoundingClientRect() : null;
+    const preferredLeft = anchorRectForX
+      ? anchorRectForX.right - rootRect.left + CARD_GAP - width
+      : paneRight - CARD_GAP - width;
+    // 左/右都夹在评论栏内，结构上不可能盖到左栏
+    const left = Math.max(paneLeft + CARD_GAP, Math.min(preferredLeft, paneRight - CARD_GAP - width));
+    card.style.left = `${Math.round(left)}px`;
+    card.style.right = 'auto';
 
     // 垂直可用区：评论列表的可见部分（上沿在回复框/工具行之下）
     const paneTop = Math.max(bounds.top, rootRect.top) - rootRect.top;
@@ -105,8 +114,7 @@ export function createCommentCard({
         top = Math.max(paneTop + 8, Math.min(below, paneBottom - 8 - measured));
       }
       // 箭头跟着图标走，但夹在卡片内
-      const cardLeft = paneRight - right - width;
-      const arrowLeft = Math.max(14, Math.min(anchorCenter - cardLeft, width - 14));
+      const arrowLeft = Math.max(14, Math.min(anchorCenter - left, width - 14));
       card.style.setProperty('--pv-card-arrow-left', `${Math.round(arrowLeft)}px`);
     }
     const maxTop = paneBottom - 8 - measured;

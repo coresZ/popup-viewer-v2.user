@@ -83,21 +83,30 @@ function borderFor(mode) {
   return FALLBACK[mode].border;
 }
 
-/** 判定 X 主题模式：沿用 peek 已验证的 body 背景色判定 */
+/** 判定 X 主题模式：优先新前端的 data-theme，再回退 body/html 背景色判定 */
 export function readXTheme() {
-  const bodyBg = computed(document.body, 'backgroundColor');
-  const mode = /rgb\(0,\s*0,\s*0\)/.test(bodyBg || '')
-    ? 'dark'
-    : /rgb\((?:21|22),\s*(?:31|32),\s*(?:42|43)\)/.test(bodyBg || '')
-      ? 'dim'
-      : 'light';
+  const themeAttr = String((document.documentElement && document.documentElement.getAttribute('data-theme')) || '').toLowerCase();
+  const bodyBg = computed(document.body, 'backgroundColor') || computed(document.documentElement, 'backgroundColor');
+  const dimByBg = /rgb\((?:21|22),\s*(?:31|32),\s*(?:42|43)\)/.test(bodyBg || '');
+  const mode =
+    themeAttr === 'light'
+      ? 'light'
+      : dimByBg
+        ? 'dim'
+        : themeAttr === 'dark' || /rgb\(0,\s*0,\s*0\)/.test(bodyBg || '')
+          ? 'dark'
+          : 'light';
   const base = FALLBACK[mode];
   return {
     mode,
     // 采样只保留来源可靠的几项：body 背景、帖子正文色、body 字体；
     // 链接色不用采样值（X 浅色原生 #1d9bf0 对白底仅 3.0:1），走可读主题表。
     bg: bodyBg || base.bg,
-    fg: firstComputed(['[data-testid="tweetText"]', 'article[data-testid="tweet"]'], 'color') || base.fg,
+    fg:
+      firstComputed(
+        ['[data-testid="tweetText"]', 'article [dir="auto"].whitespace-pre-wrap', 'article[data-testid="tweet"]', 'article'],
+        'color'
+      ) || base.fg,
     muted: mutedFor(mode),
     border: borderFor(mode),
     soft: base.soft,

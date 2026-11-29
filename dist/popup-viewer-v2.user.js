@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          页内弹窗打开新帖
 // @namespace     http://tampermonkey.net/
-// @version       2.3.8
+// @version       2.3.9
 // @description   点击论坛帖子链接，在弹窗中加载内容 (插件化架构 V2)
 // @author        cores
 // @include       *://*/*
@@ -49,7 +49,7 @@
     if (!DEBUG) return;
     try {
       var d = document.createElement("div");
-      d.textContent = "[PV2] boot v" + (true ? "2.3.8" : "?");
+      d.textContent = "[PV2] boot v" + (true ? "2.3.9" : "?");
       d.style.cssText = "position:fixed;top:12px;left:12px;z-index:2147483647;background:#7c3aed;color:#fff;padding:6px 12px;font-size:12px;border-radius:6px;font-family:sans-serif";
       (document.body || document.documentElement).appendChild(d);
     } catch (e) {
@@ -8900,6 +8900,8 @@ article.pv-x-post[data-reply-target='true'] {
   var X_DOMAINS = ["x.com", "twitter.com"];
   var STATUS_PATTERN = /^\/(?:i\/web\/)?([^/?#]+)\/status\/(\d+)/i;
   var PROFILE_PATTERN = /^\/([A-Za-z0-9_]+)\/?$/;
+  var TWEET_ARTICLE_SELECTOR = 'article[data-testid="tweet"], article';
+  var TWEET_TEXT_SELECTOR = '[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap';
   var XAdapter = class extends BaseAdapter {
     constructor() {
       super();
@@ -8934,11 +8936,13 @@ article.pv-x-post[data-reply-target='true'] {
       if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return null;
       const target = event.target;
       if (!target || typeof target.closest !== "function") return null;
-      const article = target.closest('article[data-testid="tweet"]');
+      const clickedArticle = this.findArticle(target);
+      if (!clickedArticle) return null;
+      const article = this.topLevelArticle(clickedArticle);
       if (!article) return null;
-      if (!this.isTopLevelTweet(article)) return null;
       if (this.shouldSkipTarget(target)) return null;
-      const quoteScope = this.findClickedQuoteScope(article, target);
+      const nestedQuote = clickedArticle !== article ? clickedArticle : null;
+      const quoteScope = nestedQuote || this.findClickedQuoteScope(article, target);
       if (this.isDetailPage() && !quoteScope) return null;
       const quotedUrl = quoteScope ? this.findQuotedPostUrl(article, quoteScope) : null;
       const anchor = target.closest('a[href*="/status/"]');
@@ -8948,6 +8952,29 @@ article.pv-x-post[data-reply-target='true'] {
       const scope = quoteScope || article;
       return { url, title: this.titleOf(scope), element: article };
     }
+    /** 从点击目标向上找到「像帖子」的 article（新前端 article 也被非帖子内容复用） */
+    findArticle(target) {
+      const article = target.closest(TWEET_ARTICLE_SELECTOR);
+      return article && this.looksLikeTweet(article) ? article : null;
+    }
+    /** 新 DOM 没有 data-testid，用「帖子时间链接 + 正文/作者节点」判断是不是一条帖子 */
+    looksLikeTweet(article) {
+      if (!article) return false;
+      if (article.matches('article[data-testid="tweet"]')) return true;
+      return Boolean(
+        article.querySelector('a[href*="/status/"]') && (article.querySelector(TWEET_TEXT_SELECTOR) || article.querySelector('a[href^="/"]'))
+      );
+    }
+    /** 向上找到最外层帖子 article（引用帖的 article 嵌在外层里） */
+    topLevelArticle(article) {
+      let current = article;
+      for (let depth = 0; current && depth < 5; depth += 1) {
+        const parent = current.parentElement && current.parentElement.closest("article");
+        if (!parent) return current;
+        current = parent;
+      }
+      return current;
+    }
     /** 视觉增强：X 的列表是虚拟化 React 树，这里不做任何 DOM 改写，避免与其渲染冲突 */
     enhance() {
       return false;
@@ -8956,14 +8983,17 @@ article.pv-x-post[data-reply-target='true'] {
     isTopLevelTweet(article) {
       var _a;
       try {
-        return !((_a = article.parentElement) == null ? void 0 : _a.closest('article[data-testid="tweet"]'));
+        return !((_a = article.parentElement) == null ? void 0 : _a.closest(TWEET_ARTICLE_SELECTOR));
       } catch {
         return true;
       }
     }
     shouldSkipTarget(target) {
-      if (target.closest('button, input, textarea, select, [contenteditable="true"], video')) return true;
-      if (target.closest('[data-testid="tweetPhoto"]')) return true;
+      if (target.closest(
+        'button, input, textarea, select, [contenteditable="true"], video, [role="button"], [data-slot="xds-button"]'
+      ))
+        return true;
+      if (target.closest('img, [data-testid="tweetPhoto"], [data-testid="videoPlayer"]')) return true;
       const anchor = target.closest("a[href]");
       return Boolean(anchor && !this.normalizePostUrl(anchor.getAttribute("href")));
     }
@@ -8986,8 +9016,12 @@ article.pv-x-post[data-reply-target='true'] {
       return null;
     }
     authorProfileHref(scope) {
+      var _a;
       const userName = scope.querySelector('[data-testid="User-Name"]');
-      return [...(userName == null ? void 0 : userName.querySelectorAll("a[href]")) || []].map((a) => a.getAttribute("href")).find((href) => PROFILE_PATTERN.test(href || "")) || null;
+      const links = [...userName ? userName.querySelectorAll("a[href]") : scope.querySelectorAll("a[href]")];
+      const candidates = links.filter((a) => PROFILE_PATTERN.test(a.getAttribute("href") || ""));
+      const withText = candidates.find((a) => String(a.innerText || "").trim());
+      return ((_a = withText || candidates[0]) == null ? void 0 : _a.getAttribute("href")) || null;
     }
     statusLinks(scope) {
       var _a;
@@ -9019,8 +9053,17 @@ article.pv-x-post[data-reply-target='true'] {
     titleOf(scope) {
       var _a, _b, _c, _d, _e, _f;
       try {
-        const name = (_d = (_c = (_b = (_a = scope.querySelector('[data-testid="User-Name"]')) == null ? void 0 : _a.innerText) == null ? void 0 : _b.split("\n")) == null ? void 0 : _c[0]) == null ? void 0 : _d.trim();
-        const text = (_f = (_e = scope.querySelector('[data-testid="tweetText"]')) == null ? void 0 : _e.innerText) == null ? void 0 : _f.trim();
+        let name = (_d = (_c = (_b = (_a = scope.querySelector('[data-testid="User-Name"]')) == null ? void 0 : _a.innerText) == null ? void 0 : _b.split("\n")) == null ? void 0 : _c[0]) == null ? void 0 : _d.trim();
+        if (!name) {
+          const author = [...scope.querySelectorAll("a[href]")].find(
+            (a) => PROFILE_PATTERN.test(a.getAttribute("href") || "") && String(a.innerText || "").trim()
+          );
+          name = author ? String(author.innerText).trim().split("\n")[0] : "";
+        }
+        let text = (_f = (_e = scope.querySelector('[data-testid="tweetText"]')) == null ? void 0 : _e.innerText) == null ? void 0 : _f.trim();
+        if (!text) {
+          text = [...scope.querySelectorAll('[dir="auto"]')].map((node) => String(node.innerText || "").trim()).filter((value) => value && value !== name).sort((a, b) => b.length - a.length)[0];
+        }
         if (name && text) return `${name}: ${text.slice(0, 60)}`;
         return name || (text ? text.slice(0, 60) : "") || "X 帖子";
       } catch (err) {
@@ -9050,6 +9093,14 @@ article.pv-x-post[data-reply-target='true'] {
   var transactionIdFn;
   var transactionIdProbedAt = 0;
   var operationCache = /* @__PURE__ */ new Map();
+  var relayOperations = /* @__PURE__ */ new Map();
+  var ssrThreads = /* @__PURE__ */ new Map();
+  var ssrArticles = /* @__PURE__ */ new Map();
+  var SSR_CACHE_LIMIT = 12;
+  function cacheSsr(map, key, value) {
+    map.set(key, value);
+    while (map.size > SSR_CACHE_LIMIT) map.delete(map.keys().next().value);
+  }
   function pageWindow() {
     try {
       if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
@@ -9227,10 +9278,21 @@ article.pv-x-post[data-reply-target='true'] {
   function findOperation(win, operationName) {
     const cached = operationCache.get(operationName);
     if (cached && (cached.found || Date.now() - cached.at < OPERATION_MISS_TTL_MS)) return cached.found;
+    const relay = relayOperations.get(operationName);
+    if (relay) return relay;
     const predicate = (value) => value && value.operationName === operationName && typeof value.queryId === "string";
     const found = scanRuntime(getWebpackRuntime(win), operationName, predicate) || null;
-    operationCache.set(operationName, { found, at: Date.now() });
-    return found;
+    if (found) {
+      operationCache.set(operationName, { found, at: Date.now() });
+      return found;
+    }
+    const template = captured.templates.get(operationName);
+    if (template) {
+      const match = String(template.url || "").match(GRAPHQL_PATH);
+      if (match) return { queryId: match[1], template, relay: true };
+    }
+    operationCache.set(operationName, { found: null, at: Date.now() });
+    return null;
   }
   function findTransactionIdFunction(win) {
     var _a;
@@ -9304,6 +9366,7 @@ article.pv-x-post[data-reply-target='true'] {
       transactionIdFn = findTransactionIdFunction(win) || null;
     }
     if (typeof transactionIdFn !== "function") return null;
+    if (transactionIdFn.length <= 2) return transactionIdFn(path, method);
     return transactionIdFn(win.location.host, path, method);
   }
   async function readJson(response) {
@@ -9318,6 +9381,16 @@ article.pv-x-post[data-reply-target='true'] {
     }
     return json;
   }
+  function relayVariables(operation, variables) {
+    if (!operation || !operation.relay || !operation.variables) return variables;
+    const base = { ...operation.variables };
+    for (const [key, value] of Object.entries(variables || {})) {
+      if (key in base) base[key] = value;
+    }
+    if ("tweetId" in (variables || {}) && "restId" in base) base.restId = variables.tweetId;
+    if ("restId" in (variables || {}) && "tweetId" in base) base.tweetId = variables.restId;
+    return base;
+  }
   async function graphql(win, operationName, variables, method = "POST", signal) {
     const operation = findOperation(win, operationName);
     if (!operation) throw new Error(`当前 X 页面尚未加载 ${operationName} 操作，请刷新页面后重试`);
@@ -9325,31 +9398,46 @@ article.pv-x-post[data-reply-target='true'] {
     const metadata = operation.metadata || {};
     const features = toggleMap(metadata.featureSwitches);
     const fieldToggles = toggleMap(metadata.fieldToggles);
+    const payload = relayVariables(operation, variables);
     const headers = await requestHeaders(win, path, method, method === "POST");
     if (method === "GET") {
       const url = new URL(path, win.location.origin);
-      url.searchParams.set("variables", JSON.stringify(variables));
-      url.searchParams.set("features", JSON.stringify(features));
-      url.searchParams.set("fieldToggles", JSON.stringify(fieldToggles));
+      url.searchParams.set("variables", JSON.stringify(payload));
+      if (Object.keys(features).length) url.searchParams.set("features", JSON.stringify(features));
+      if (Object.keys(fieldToggles).length) url.searchParams.set("fieldToggles", JSON.stringify(fieldToggles));
       return readJson(await win.fetch(url.toString(), { method, headers, credentials: "include", cache: "no-store", signal }));
     }
+    const body = { variables: payload, queryId: operation.queryId };
+    if (Object.keys(features).length) body.features = features;
     return readJson(
       await win.fetch(path, {
         method,
         headers,
         credentials: "include",
         cache: "no-store",
-        body: JSON.stringify({ variables, features, queryId: operation.queryId })
+        body: JSON.stringify(body)
       })
     );
   }
-  function readArticle(win, tweetId) {
-    return graphql(
-      win,
-      "TweetResultByRestId",
-      { tweetId: String(tweetId), withCommunity: false, includePromotedContent: false, withVoice: false },
-      "GET"
-    );
+  async function readArticle(win, tweetId) {
+    try {
+      return await graphql(
+        win,
+        "TweetResultByRestId",
+        { tweetId: String(tweetId), withCommunity: false, includePromotedContent: false, withVoice: false },
+        "GET"
+      );
+    } catch (primaryError) {
+      const cached = ssrArticles.get(String(tweetId));
+      if (cached) return cached;
+      try {
+        const fetched = await readArticleFromSsr(win, tweetId);
+        if (fetched) return fetched;
+      } catch (err) {
+        logger.debug("[xBridge] SSR article fallback failed", err);
+      }
+      throw primaryError;
+    }
   }
   async function replayTweetDetail(win, tweetId, cursor) {
     const template = captured.templates.get("TweetDetail");
@@ -9368,6 +9456,116 @@ article.pv-x-post[data-reply-target='true'] {
     const headers = { ...template.headers, ...await requestHeaders(win, url.pathname, template.method, false) };
     return readJson(await win.fetch(url.toString(), { method: template.method, headers, credentials: "include", cache: "no-store" }));
   }
+  function decodeJsString(raw) {
+    const text = String(raw || "");
+    try {
+      return JSON.parse(`"${text}"`);
+    } catch (err) {
+    }
+    return text.replace(/\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, (match, esc) => {
+      if (esc[0] === "u" || esc[0] === "x") return String.fromCharCode(parseInt(esc.slice(1), 16));
+      switch (esc) {
+        case "n":
+          return "\n";
+        case "r":
+          return "\r";
+        case "t":
+          return "	";
+        case "b":
+          return "\b";
+        case "f":
+          return "\f";
+        case '"':
+          return '"';
+        case "\\":
+          return "\\";
+        case "/":
+          return "/";
+        default:
+          return esc;
+      }
+    });
+  }
+  function* resultOkPayloads(html) {
+    const text = String(html || "");
+    const re = /kind:"Result\.Ok",value:"((?:\\.|[^"\\])*)"/g;
+    let match;
+    while (match = re.exec(text)) {
+      const decoded = decodeJsString(match[1]);
+      if (!decoded) continue;
+      try {
+        const json = JSON.parse(decoded);
+        if (json && json.data) yield json;
+      } catch (err) {
+      }
+    }
+  }
+  function extractThreadPayload(html) {
+    for (const json of resultOkPayloads(html)) {
+      const data = json.data || {};
+      if (data.threaded_conversation_with_injections_v2 || data.threaded_conversation_with_injections) return json;
+    }
+    return null;
+  }
+  function extractTweetResultPayload(html) {
+    for (const json of resultOkPayloads(html)) {
+      if (json.data && json.data.tweet_result_by_rest_id) return json;
+    }
+    return null;
+  }
+  function extractRelayOperation(html, operationName) {
+    const text = String(html || "");
+    const re = /key:"([A-Za-z0-9_-]{22})((?:\\.|[^"\\])*)",name:"([A-Za-z0-9_]+)"/g;
+    let match;
+    while (match = re.exec(text)) {
+      if (operationName && match[3] !== operationName) continue;
+      const raw = String(match[2] || "").trim();
+      let variables = {};
+      if (raw) {
+        try {
+          variables = JSON.parse(decodeJsString(raw));
+        } catch (err) {
+          continue;
+        }
+      }
+      if (!variables || typeof variables !== "object") continue;
+      return { queryId: match[1], variables };
+    }
+    return null;
+  }
+  async function fetchStatusHtml(win, tweetId) {
+    const response = await win.fetch(`/i/status/${encodeURIComponent(String(tweetId))}`, {
+      method: "GET",
+      headers: { accept: "text/html" },
+      credentials: "include",
+      cache: "no-store"
+    });
+    if (!response.ok) return null;
+    return response.text();
+  }
+  async function readThreadFromSsr(win, tweetId) {
+    const key = String(tweetId);
+    if (ssrThreads.has(key)) return ssrThreads.get(key);
+    const html = await fetchStatusHtml(win, tweetId);
+    if (!html) return null;
+    const payload = extractThreadPayload(html);
+    if (!payload) return null;
+    const operation = extractRelayOperation(html, "TweetDetail");
+    if (operation) relayOperations.set("TweetDetail", operation);
+    const article = extractTweetResultPayload(html);
+    if (article) cacheSsr(ssrArticles, key, article);
+    cacheSsr(ssrThreads, key, payload);
+    return payload;
+  }
+  async function readArticleFromSsr(win, tweetId) {
+    const key = String(tweetId);
+    if (ssrArticles.has(key)) return ssrArticles.get(key);
+    const html = await fetchStatusHtml(win, tweetId);
+    if (!html) return null;
+    const payload = extractTweetResultPayload(html);
+    if (payload) cacheSsr(ssrArticles, key, payload);
+    return payload;
+  }
   async function readThread(win, tweetId, cursor) {
     const variables = {
       focalTweetId: String(tweetId),
@@ -9381,6 +9579,14 @@ article.pv-x-post[data-reply-target='true'] {
       withVoice: true
     };
     if (cursor) variables.cursor = cursor;
+    if (!cursor && !getWebpackRuntime(win)) {
+      try {
+        const ssr = await readThreadFromSsr(win, tweetId);
+        if (ssr) return ssr;
+      } catch (err) {
+        logger.debug("[xBridge] SSR thread fallback failed", err);
+      }
+    }
     try {
       return await graphql(win, "TweetDetail", variables, "GET");
     } catch (primaryError) {
@@ -9389,6 +9595,14 @@ article.pv-x-post[data-reply-target='true'] {
         return null;
       });
       if (replayed) return replayed;
+      if (!cursor) {
+        try {
+          const ssr = await readThreadFromSsr(win, tweetId);
+          if (ssr) return ssr;
+        } catch (err) {
+          logger.debug("[xBridge] SSR thread fallback failed", err);
+        }
+      }
       throw primaryError;
     }
   }
@@ -9524,6 +9738,7 @@ article.pv-x-post[data-reply-target='true'] {
       bearerSource: captured.bearerSource,
       authHeaders: Object.keys(captured.auth),
       templates: [...captured.templates.keys()],
+      relayOperations: [...relayOperations.keys()],
       hasTranslationTemplate: Boolean(captured.translationTemplate),
       hasWebpackRuntime: Boolean(webpackRuntime)
     };
@@ -9565,7 +9780,7 @@ article.pv-x-post[data-reply-target='true'] {
   function unwrapResult(value) {
     let current = value && typeof value === "object" ? value : null;
     for (let index = 0; current && index < MAX_UNWRAP_HOPS; index += 1) {
-      if (current.legacy && current.rest_id) return current;
+      if (current.rest_id && (current.legacy || current.details || current.core)) return current;
       if (current.tweet && typeof current.tweet === "object") {
         current = current.tweet;
         continue;
@@ -9643,7 +9858,10 @@ article.pv-x-post[data-reply-target='true'] {
     return (within.length ? within[within.length - 1] : measured[0]) || variants[0] || null;
   }
   function mediaItems(tweet, legacy) {
-    const modern = Array.isArray(tweet.media) ? tweet.media : tweet.media && (tweet.media.all || tweet.media.media) || [];
+    const modern = firstNonEmptyList(
+      Array.isArray(tweet.media_entities2) ? tweet.media_entities2 : [],
+      Array.isArray(tweet.media) ? tweet.media : tweet.media && (tweet.media.all || tweet.media.media) || []
+    );
     const list = mediaListOf(legacy, modern);
     const items = [];
     for (const raw of list) {
@@ -9689,7 +9907,7 @@ article.pv-x-post[data-reply-target='true'] {
     return null;
   }
   function articleResult(tweet) {
-    let current = tweet.article && tweet.article.article_results && tweet.article.article_results.result || tweet.article && tweet.article.result || tweet.article_results && tweet.article_results.result || tweet.article || null;
+    let current = tweet.article && tweet.article.article_results && tweet.article.article_results.result || tweet.article && tweet.article.result || tweet.article_results && tweet.article_results.result || tweet.article || tweet.details && tweet.details.article || tweet.details && tweet.details.article_results && tweet.details.article_results.result || null;
     for (let index = 0; current && index < 5; index += 1) {
       if (current.title || current.preview_text || current.cover_media || current.cover_image || current.content_state || current.contentState || current.plain_text || current.plainText) {
         return current;
@@ -9889,17 +10107,70 @@ article.pv-x-post[data-reply-target='true'] {
     const quoted = unwrapResult(node);
     return quoted ? liteModel(quoted, false) : null;
   }
+  function firstNonEmptyList(...values) {
+    for (const value of values) {
+      if (Array.isArray(value) && value.length > 0) return value;
+    }
+    return [];
+  }
+  function entitySetOf(tweet, legacy) {
+    const base = legacy && legacy.entities || {};
+    const details = tweet && tweet.details || {};
+    return {
+      urls: firstNonEmptyList(tweet && tweet.url_entities, base.urls),
+      user_mentions: firstNonEmptyList(tweet && tweet.mention_entities, base.user_mentions),
+      hashtags: firstNonEmptyList(details.hashtag_entities, base.hashtags),
+      symbols: firstNonEmptyList(details.cashtag_entities, base.symbols),
+      // 新 schema 的 legacy.entities.media 只剩 expanded_url，完整媒体在 media_entities2：
+      // 必须优先取后者，否则视频/图片会被当成没有地址的空项丢掉
+      media: firstNonEmptyList(tweet && tweet.media_entities2 || [], base.media)
+    };
+  }
+  function normalizedLegacy(tweet) {
+    const legacy = tweet && tweet.legacy || {};
+    const details = tweet && tweet.details || {};
+    const counts = tweet && tweet.counts || {};
+    const entities = entitySetOf(tweet, legacy);
+    const media = firstNonEmptyList(
+      tweet && tweet.media_entities2 || [],
+      entities.media,
+      legacy.extended_entities && legacy.extended_entities.media
+    );
+    const replyTo = tweet && tweet.reply_to_results && tweet.reply_to_results.rest_id;
+    const pick = (legacyKey, countKey) => legacy[legacyKey] !== void 0 ? legacy[legacyKey] : counts[countKey];
+    return {
+      ...legacy,
+      full_text: details.full_text !== void 0 ? details.full_text : legacy.full_text,
+      // 回复帖会跳过开头 @提及：新 schema 把窗口放在 details.display_text_range
+      display_text_range: details.display_text_range !== void 0 ? details.display_text_range : legacy.display_text_range,
+      created_at: legacy.created_at || (details.created_at_ms !== void 0 && details.created_at_ms !== null ? new Date(Number(details.created_at_ms)).toISOString() : ""),
+      in_reply_to_status_id_str: legacy.in_reply_to_status_id_str || (replyTo !== void 0 && replyTo !== null ? String(replyTo) : ""),
+      conversation_id_str: legacy.conversation_id_str || details.conversation_id_str || "",
+      reply_count: pick("reply_count", "reply_count"),
+      favorite_count: pick("favorite_count", "favorite_count"),
+      retweet_count: pick("retweet_count", "retweet_count"),
+      quote_count: pick("quote_count", "quote_count"),
+      bookmark_count: pick("bookmark_count", "bookmark_count"),
+      truncated: legacy.truncated !== void 0 ? legacy.truncated : details.truncated,
+      favorited: legacy.favorited !== void 0 ? legacy.favorited : tweet && tweet.favorited,
+      retweeted: legacy.retweeted !== void 0 ? legacy.retweeted : tweet && tweet.retweeted,
+      bookmarked: legacy.bookmarked !== void 0 ? legacy.bookmarked : tweet && tweet.bookmarked,
+      entities,
+      extended_entities: { ...legacy.extended_entities || {}, media }
+    };
+  }
   function liteModel(node, withQuote = true) {
     const tweet = unwrapResult(node);
     if (!tweet) return null;
-    const legacy = tweet.legacy || {};
+    const legacy = normalizedLegacy(tweet);
     const user = unwrapUser(tweet.core && tweet.core.user_results) || unwrapUser(tweet.user_results);
     const userLegacy = user && user.legacy || {};
     const userCore = user && user.core || {};
     const perspectives = user && user.relationship_perspectives || {};
     const counts = user && user.relationship_counts || {};
     const bio = user && user.profile_bio || {};
-    const noteText = tweet.note_tweet && tweet.note_tweet.note_tweet_results && tweet.note_tweet.note_tweet_results.result;
+    const verification = user && user.verification || {};
+    const noteText = tweet.note_tweet && tweet.note_tweet.note_tweet_results && tweet.note_tweet.note_tweet_results.result || tweet.note_tweet_results && tweet.note_tweet_results.result || tweet.details && tweet.details.note_tweet && tweet.details.note_tweet.result || null;
     const media = mediaItems(tweet, legacy);
     const noteFullText = noteText && typeof noteText.text === "string" ? noteText.text : "";
     const usingNoteText = Boolean(noteFullText);
@@ -9916,7 +10187,8 @@ article.pv-x-post[data-reply-target='true'] {
       // @提及 / #话题 / $代码 / 链接的可渲染区间（含码点→UTF-16 偏移换算与显示窗口裁剪）
       entities: entityRanges(entitySet, fullText, window_),
       // 是否已拿到全文；needsExpand 表示需要「显示更多」补全（供渲染层出按钮）
-      hasFullText: usingNoteText,
+      // 新 schema 的 details.full_text 在 TweetResultByRestId 补全响应里就是全文
+      hasFullText: usingNoteText || Boolean(tweet.details && String(tweet.details.full_text || "").trim()),
       needsExpand: truncated && !usingNoteText,
       createdAt: String(legacy.created_at || ""),
       author: {
@@ -9927,7 +10199,9 @@ article.pv-x-post[data-reply-target='true'] {
         avatar: String(
           userLegacy.profile_image_url_https || user && user.avatar && user.avatar.image_url || ""
         ).replace("_normal.", "_200x200."),
-        verified: Boolean(user && (user.is_blue_verified || userLegacy.verified)),
+        verified: Boolean(
+          user && (user.is_blue_verified || userLegacy.verified || verification && verification.is_blue_verified)
+        ),
         // 资料卡所需字段
         description: String(userLegacy.description || userCore.description || bio.description || ""),
         followers: numberValue(userLegacy.followers_count !== void 0 ? userLegacy.followers_count : counts.followers_count !== void 0 ? counts.followers_count : counts.followers),
@@ -10123,15 +10397,20 @@ article.pv-x-post[data-reply-target='true'] {
     return FALLBACK[mode].border;
   }
   function readXTheme() {
-    const bodyBg = computed(document.body, "backgroundColor");
-    const mode = /rgb\(0,\s*0,\s*0\)/.test(bodyBg || "") ? "dark" : /rgb\((?:21|22),\s*(?:31|32),\s*(?:42|43)\)/.test(bodyBg || "") ? "dim" : "light";
+    const themeAttr = String(document.documentElement && document.documentElement.getAttribute("data-theme") || "").toLowerCase();
+    const bodyBg = computed(document.body, "backgroundColor") || computed(document.documentElement, "backgroundColor");
+    const dimByBg = /rgb\((?:21|22),\s*(?:31|32),\s*(?:42|43)\)/.test(bodyBg || "");
+    const mode = themeAttr === "light" ? "light" : dimByBg ? "dim" : themeAttr === "dark" || /rgb\(0,\s*0,\s*0\)/.test(bodyBg || "") ? "dark" : "light";
     const base = FALLBACK[mode];
     return {
       mode,
       // 采样只保留来源可靠的几项：body 背景、帖子正文色、body 字体；
       // 链接色不用采样值（X 浅色原生 #1d9bf0 对白底仅 3.0:1），走可读主题表。
       bg: bodyBg || base.bg,
-      fg: firstComputed(['[data-testid="tweetText"]', 'article[data-testid="tweet"]'], "color") || base.fg,
+      fg: firstComputed(
+        ['[data-testid="tweetText"]', 'article [dir="auto"].whitespace-pre-wrap', 'article[data-testid="tweet"]', "article"],
+        "color"
+      ) || base.fg,
       muted: mutedFor(mode),
       border: borderFor(mode),
       soft: base.soft,
@@ -10301,6 +10580,7 @@ article.pv-x-post[data-reply-target='true'] {
 
   // src/x/xIcons.js
   var SELECTORS = {
+    // 旧前端
     reply: ['[data-testid="reply"] svg'],
     repost: ['[data-testid="retweet"] svg'],
     like: ['[data-testid="like"] svg'],
@@ -10309,7 +10589,48 @@ article.pv-x-post[data-reply-target='true'] {
     views: ['[data-testid="analytics"] svg', 'a[href$="/analytics"] svg'],
     verified: ['[data-testid="icon-verified"] svg', 'svg[aria-label*="认证"]', 'svg[aria-label*="Verified"]']
   };
+  var ENGAGEMENT_ACTION = {
+    reply: "reply",
+    repost: "retweet",
+    like: "like",
+    bookmark: "bookmark",
+    share: "share"
+  };
+  Object.entries(ENGAGEMENT_ACTION).forEach(([name, action]) => {
+    SELECTORS[name].unshift(`[data-engagement-action="${action}"] svg`);
+  });
+  var SYMBOL_IDS = {
+    reply: "icon-reply",
+    repost: "icon-repost",
+    like: "icon-heart",
+    bookmark: "icon-bookmark",
+    share: "icon-share-ios",
+    views: "icon-bar-chart",
+    verified: "icon-verified-premium-color"
+  };
+  var SVG_NS = "http://www.w3.org/2000/svg";
   var cache = /* @__PURE__ */ new Map();
+  function inlineSymbolUses(svg2) {
+    for (const use of [...svg2.querySelectorAll("use")]) {
+      const href = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+      const id = href.startsWith("#") ? href.slice(1) : "";
+      const symbol = id ? document.getElementById(id) : null;
+      if (!symbol) continue;
+      const fragment = document.createDocumentFragment();
+      for (const child of [...symbol.childNodes]) fragment.appendChild(child.cloneNode(true));
+      use.replaceWith(fragment);
+    }
+    return svg2;
+  }
+  function symbolIcon(name) {
+    const symbol = document.getElementById(SYMBOL_IDS[name] || "");
+    if (!symbol || String(symbol.tagName).toLowerCase() !== "symbol") return null;
+    const svg2 = document.createElementNS(SVG_NS, "svg");
+    svg2.setAttribute("viewBox", symbol.getAttribute("viewBox") || "0 0 24 24");
+    svg2.setAttribute("fill", "currentColor");
+    for (const child of [...symbol.childNodes]) svg2.appendChild(child.cloneNode(true));
+    return svg2;
+  }
   function xIcon(name) {
     const cached = cache.get(name);
     if (cached) return cached.cloneNode(true);
@@ -10323,6 +10644,7 @@ article.pv-x-post[data-reply-target='true'] {
       if (source && String(source.tagName).toLowerCase() === "svg") break;
       source = null;
     }
+    if (!source) source = symbolIcon(name);
     if (!source) return null;
     const clone = source.cloneNode(true);
     clone.removeAttribute("width");
@@ -10330,6 +10652,7 @@ article.pv-x-post[data-reply-target='true'] {
     clone.removeAttribute("style");
     clone.setAttribute("aria-hidden", "true");
     clone.setAttribute("focusable", "false");
+    inlineSymbolUses(clone);
     cache.set(name, clone);
     return clone.cloneNode(true);
   }
@@ -12124,10 +12447,13 @@ article.pv-x-post[data-reply-target='true'] {
       if (paneWidth <= 0) return;
       const width = Math.max(180, Math.min(CARD_WIDTH, paneWidth - CARD_GAP * 2));
       card.style.width = `${Math.round(width)}px`;
+      const paneLeft = bounds.left - rootRect.left;
       const paneRight = bounds.right - rootRect.left;
-      const right = Math.max(rootRect.width - paneRight + CARD_GAP, CARD_GAP);
-      card.style.right = `${Math.round(right)}px`;
-      card.style.left = "auto";
+      const anchorRectForX = anchorNode && anchorNode.isConnected ? anchorNode.getBoundingClientRect() : null;
+      const preferredLeft = anchorRectForX ? anchorRectForX.right - rootRect.left + CARD_GAP - width : paneRight - CARD_GAP - width;
+      const left = Math.max(paneLeft + CARD_GAP, Math.min(preferredLeft, paneRight - CARD_GAP - width));
+      card.style.left = `${Math.round(left)}px`;
+      card.style.right = "auto";
       const paneTop = Math.max(bounds.top, rootRect.top) - rootRect.top;
       const paneBottom = Math.min(bounds.bottom, rootRect.bottom) - rootRect.top;
       const maxHeight = Math.max(CARD_MIN_HEIGHT, Math.min(CARD_MAX_HEIGHT, paneBottom - paneTop - CARD_GAP * 2));
@@ -12151,8 +12477,7 @@ article.pv-x-post[data-reply-target='true'] {
         } else {
           top = Math.max(paneTop + 8, Math.min(below, paneBottom - 8 - measured));
         }
-        const cardLeft = paneRight - right - width;
-        const arrowLeft = Math.max(14, Math.min(anchorCenter - cardLeft, width - 14));
+        const arrowLeft = Math.max(14, Math.min(anchorCenter - left, width - 14));
         card.style.setProperty("--pv-card-arrow-left", `${Math.round(arrowLeft)}px`);
       }
       const maxTop = paneBottom - 8 - measured;
@@ -12447,11 +12772,12 @@ article.pv-x-post[data-reply-target='true'] {
   var TARGET_LANGUAGE = "zh-cn";
   var MAX_TRANSLATION_CONCURRENCY = 2;
   function currentAccount() {
-    const button = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const button = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]') || document.querySelector('button[aria-label*="账号菜单"], button[aria-label*="Account menu"]');
     const img = button && button.querySelector("img");
     const text = String(button && button.innerText || "");
-    const handleMatch = text.match(/@([A-Za-z0-9_]+)/);
-    const name = text.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("@")) || "";
+    const altHandle = String(img && img.alt || "").match(/^@([A-Za-z0-9_]+)$/);
+    const handleMatch = text.match(/@([A-Za-z0-9_]+)/) || altHandle;
+    const name = text.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("@")) || (altHandle ? altHandle[1] : "");
     return {
       avatar: img && (img.currentSrc || img.src) || "",
       handle: handleMatch ? handleMatch[1] : "",

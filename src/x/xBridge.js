@@ -34,6 +34,20 @@ let transactionIdFn;
 let transactionIdProbedAt = 0;
 const operationCache = new Map();
 
+// 2026-11 起 X 换成 Vite/Relay 前端，不再暴露 webpack runtime：
+// operation 的 queryId / 变量模板改从页面 SSR 的 dehydrated Relay 数据里取。
+const relayOperations = new Map();
+// 同一条帖子的 SSR 响应只取一次（分页时还要复用）
+const ssrThreads = new Map();
+const ssrArticles = new Map();
+const SSR_CACHE_LIMIT = 12;
+
+/** 简单 LRU 上限：整页 SSR 响应不小，别让长时间挂着的 X 标签页无限增长 */
+function cacheSsr(map, key, value) {
+  map.set(key, value);
+  while (map.size > SSR_CACHE_LIMIT) map.delete(map.keys().next().value);
+}
+
 /** 用户脚本沙箱下的真实页面 window（TM 需 @grant unsafeWindow） */
 export function pageWindow() {
   try {
@@ -230,10 +244,28 @@ const OPERATION_MISS_TTL_MS = 5000;
 function findOperation(win, operationName) {
   const cached = operationCache.get(operationName);
   if (cached && (cached.found || Date.now() - cached.at < OPERATION_MISS_TTL_MS)) return cached.found;
+
+  // 1) 新前端：SSR 里解析出的 Relay operation（含已展开的 feature 变量模板）
+  const relay = relayOperations.get(operationName);
+  if (relay) return relay;
+
+  // 2) 旧前端：webpack 模块内省（保持原有优先级，避免用模板丢掉 feature 元数据）
   const predicate = (value) => value && value.operationName === operationName && typeof value.queryId === 'string';
   const found = scanRuntime(getWebpackRuntime(win), operationName, predicate) || null;
-  operationCache.set(operationName, { found, at: Date.now() });
-  return found;
+  if (found) {
+    operationCache.set(operationName, { found, at: Date.now() });
+    return found;
+  }
+
+  // 3) 已经捕获过同名请求：URL 里就带着 queryId，可直接复用
+  const template = captured.templates.get(operationName);
+  if (template) {
+    const match = String(template.url || '').match(GRAPHQL_PATH);
+    if (match) return { queryId: match[1], template, relay: true };
+  }
+
+  operationCache.set(operationName, { found: null, at: Date.now() });
+  return null;
 }
 
 /** X 的 x-client-transaction-id 签名函数（成员名 kc、arity 3），找不到不阻断请求 */
@@ -324,6 +356,8 @@ async function resolveTransactionId(win, path, method) {
     transactionIdFn = findTransactionIdFunction(win) || null;
   }
   if (typeof transactionIdFn !== 'function') return null;
+  // 旧前端的签名是 (host, path, method)；2026-11 新前端改成 (path, method)
+  if (transactionIdFn.length <= 2) return transactionIdFn(path, method);
   return transactionIdFn(win.location.host, path, method);
 }
 
@@ -344,6 +378,19 @@ async function readJson(response) {
 
 // ---------- 业务请求 ----------
 
+/** Relay operation 的变量模板：新 schema 把 feature 开关也当变量传，必须原样带上 */
+function relayVariables(operation, variables) {
+  if (!operation || !operation.relay || !operation.variables) return variables;
+  const base = { ...operation.variables };
+  for (const [key, value] of Object.entries(variables || {})) {
+    if (key in base) base[key] = value;
+  }
+  // 新旧字段名迁移：TweetResultByRestId 的 tweetId → restId
+  if ('tweetId' in (variables || {}) && 'restId' in base) base.restId = variables.tweetId;
+  if ('restId' in (variables || {}) && 'tweetId' in base) base.tweetId = variables.restId;
+  return base;
+}
+
 async function graphql(win, operationName, variables, method = 'POST', signal) {
   const operation = findOperation(win, operationName);
   if (!operation) throw new Error(`当前 X 页面尚未加载 ${operationName} 操作，请刷新页面后重试`);
@@ -351,32 +398,48 @@ async function graphql(win, operationName, variables, method = 'POST', signal) {
   const metadata = operation.metadata || {};
   const features = toggleMap(metadata.featureSwitches);
   const fieldToggles = toggleMap(metadata.fieldToggles);
+  const payload = relayVariables(operation, variables);
   const headers = await requestHeaders(win, path, method, method === 'POST');
   if (method === 'GET') {
     const url = new URL(path, win.location.origin);
-    url.searchParams.set('variables', JSON.stringify(variables));
-    url.searchParams.set('features', JSON.stringify(features));
-    url.searchParams.set('fieldToggles', JSON.stringify(fieldToggles));
+    url.searchParams.set('variables', JSON.stringify(payload));
+    if (Object.keys(features).length) url.searchParams.set('features', JSON.stringify(features));
+    if (Object.keys(fieldToggles).length) url.searchParams.set('fieldToggles', JSON.stringify(fieldToggles));
     return readJson(await win.fetch(url.toString(), { method, headers, credentials: 'include', cache: 'no-store', signal }));
   }
+  const body = { variables: payload, queryId: operation.queryId };
+  if (Object.keys(features).length) body.features = features;
   return readJson(
     await win.fetch(path, {
       method,
       headers,
       credentials: 'include',
       cache: 'no-store',
-      body: JSON.stringify({ variables, features, queryId: operation.queryId })
+      body: JSON.stringify(body)
     })
   );
 }
 
-function readArticle(win, tweetId) {
-  return graphql(
-    win,
-    'TweetResultByRestId',
-    { tweetId: String(tweetId), withCommunity: false, includePromotedContent: false, withVoice: false },
-    'GET'
-  );
+async function readArticle(win, tweetId) {
+  try {
+    return await graphql(
+      win,
+      'TweetResultByRestId',
+      { tweetId: String(tweetId), withCommunity: false, includePromotedContent: false, withVoice: false },
+      'GET'
+    );
+  } catch (primaryError) {
+    // 新前端：TweetResultByRestId 的 operation 也内嵌在同一张 status 页里
+    const cached = ssrArticles.get(String(tweetId));
+    if (cached) return cached;
+    try {
+      const fetched = await readArticleFromSsr(win, tweetId);
+      if (fetched) return fetched;
+    } catch (err) {
+      logger.debug('[xBridge] SSR article fallback failed', err);
+    }
+    throw primaryError;
+  }
 }
 
 /** operation 发现失败时，重放捕获到的 TweetDetail 模板（只改 variables） */
@@ -398,6 +461,137 @@ async function replayTweetDetail(win, tweetId, cursor) {
   return readJson(await win.fetch(url.toString(), { method: template.method, headers, credentials: 'include', cache: 'no-store' }));
 }
 
+// ---------- 新前端（Vite/Relay）的 SSR 内嵌响应 ----------
+// X 2026-11 的改版把页面换成 Relay + SSR：status 页的 HTML 里直接内嵌了
+// TweetDetail 的原始 JSON（还有 queryId / 变量模板）。读首屏不再依赖 webpack 内省。
+
+/** 解出内联 <script> 里的 JS 字符串字面量（Relay 的 dehydrated value 是转义后的 JSON） */
+function decodeJsString(raw) {
+  const text = String(raw || '');
+  try {
+    return JSON.parse(`"${text}"`);
+  } catch (err) {
+    // JSON.parse 不接受 \x / \' 之类，走手工兜底
+  }
+  return text.replace(/\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, (match, esc) => {
+    if (esc[0] === 'u' || esc[0] === 'x') return String.fromCharCode(parseInt(esc.slice(1), 16));
+    switch (esc) {
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      case '/':
+        return '/';
+      default:
+        return esc;
+    }
+  });
+}
+
+/** 遍历 HTML 里所有 `kind:"Result.Ok",value:"<转义 JSON>"` 的内嵌响应 */
+function* resultOkPayloads(html) {
+  const text = String(html || '');
+  const re = /kind:"Result\.Ok",value:"((?:\\.|[^"\\])*)"/g;
+  let match;
+  while ((match = re.exec(text))) {
+    const decoded = decodeJsString(match[1]);
+    if (!decoded) continue;
+    try {
+      const json = JSON.parse(decoded);
+      if (json && json.data) yield json;
+    } catch (err) {
+      // value 不一定是 JSON（日志/文本），跳过
+    }
+  }
+}
+
+/** 从 X 帖子页 SSR 里取出内嵌的 TweetDetail 原始响应（含原帖与首屏评论） */
+export function extractThreadPayload(html) {
+  for (const json of resultOkPayloads(html)) {
+    const data = json.data || {};
+    if (data.threaded_conversation_with_injections_v2 || data.threaded_conversation_with_injections) return json;
+  }
+  return null;
+}
+
+/** 从 X 帖子页 SSR 里取出内嵌的 TweetResultByRestId 响应（长贴补全用） */
+export function extractTweetResultPayload(html) {
+  for (const json of resultOkPayloads(html)) {
+    if (json.data && json.data.tweet_result_by_rest_id) return json;
+  }
+  return null;
+}
+
+/** SSR 的 dehydrated Relay key 形如 `<22 位 queryId>{...variables...}` */
+export function extractRelayOperation(html, operationName) {
+  const text = String(html || '');
+  const re = /key:"([A-Za-z0-9_-]{22})((?:\\.|[^"\\])*)",name:"([A-Za-z0-9_]+)"/g;
+  let match;
+  while ((match = re.exec(text))) {
+    if (operationName && match[3] !== operationName) continue;
+    // 少数 operation 的 key 只有 queryId（变量在请求体里），允许空模板
+    const raw = String(match[2] || '').trim();
+    let variables = {};
+    if (raw) {
+      try {
+        variables = JSON.parse(decodeJsString(raw));
+      } catch (err) {
+        continue;
+      }
+    }
+    if (!variables || typeof variables !== 'object') continue;
+    return { queryId: match[1], variables };
+  }
+  return null;
+}
+
+async function fetchStatusHtml(win, tweetId) {
+  const response = await win.fetch(`/i/status/${encodeURIComponent(String(tweetId))}`, {
+    method: 'GET',
+    headers: { accept: 'text/html' },
+    credentials: 'include',
+    cache: 'no-store'
+  });
+  if (!response.ok) return null;
+  return response.text();
+}
+
+/** 首次读帖子时直接吃 SSR 内嵌响应：新前端没有 webpack，GraphQL operation 不可内省 */
+async function readThreadFromSsr(win, tweetId) {
+  const key = String(tweetId);
+  if (ssrThreads.has(key)) return ssrThreads.get(key);
+  const html = await fetchStatusHtml(win, tweetId);
+  if (!html) return null;
+  const payload = extractThreadPayload(html);
+  if (!payload) return null;
+  const operation = extractRelayOperation(html, 'TweetDetail');
+  if (operation) relayOperations.set('TweetDetail', operation);
+  const article = extractTweetResultPayload(html);
+  if (article) cacheSsr(ssrArticles, key, article);
+  cacheSsr(ssrThreads, key, payload);
+  return payload;
+}
+
+async function readArticleFromSsr(win, tweetId) {
+  const key = String(tweetId);
+  if (ssrArticles.has(key)) return ssrArticles.get(key);
+  const html = await fetchStatusHtml(win, tweetId);
+  if (!html) return null;
+  const payload = extractTweetResultPayload(html);
+  if (payload) cacheSsr(ssrArticles, key, payload);
+  return payload;
+}
+
 /** 读取帖子详情（原帖 + 首屏评论）；cursor 为分页游标 */
 export async function readThread(win, tweetId, cursor) {
   const variables = {
@@ -412,6 +606,16 @@ export async function readThread(win, tweetId, cursor) {
     withVoice: true
   };
   if (cursor) variables.cursor = cursor;
+  // 新前端：没有 webpack runtime，硬走 GraphQL 会因找不到 operation 直接失败。
+  // 首屏优先吃 SSR 内嵌的原始响应（不额外发 GraphQL，X 改版也能立刻打开）。
+  if (!cursor && !getWebpackRuntime(win)) {
+    try {
+      const ssr = await readThreadFromSsr(win, tweetId);
+      if (ssr) return ssr;
+    } catch (err) {
+      logger.debug('[xBridge] SSR thread fallback failed', err);
+    }
+  }
   try {
     return await graphql(win, 'TweetDetail', variables, 'GET');
   } catch (primaryError) {
@@ -420,6 +624,15 @@ export async function readThread(win, tweetId, cursor) {
       return null;
     });
     if (replayed) return replayed;
+    // 旧前端也可能只是 operation 暂时没加载：SSR 再兜一次
+    if (!cursor) {
+      try {
+        const ssr = await readThreadFromSsr(win, tweetId);
+        if (ssr) return ssr;
+      } catch (err) {
+        logger.debug('[xBridge] SSR thread fallback failed', err);
+      }
+    }
     throw primaryError;
   }
 }
@@ -595,6 +808,7 @@ export function captureState() {
     bearerSource: captured.bearerSource,
     authHeaders: Object.keys(captured.auth),
     templates: [...captured.templates.keys()],
+    relayOperations: [...relayOperations.keys()],
     hasTranslationTemplate: Boolean(captured.translationTemplate),
     hasWebpackRuntime: Boolean(webpackRuntime)
   };
