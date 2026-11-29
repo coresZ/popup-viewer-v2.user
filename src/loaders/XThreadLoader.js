@@ -48,12 +48,21 @@ const MAX_TRANSLATION_CONCURRENCY = 2;
 
 /** 当前登录账号的头像与 @handle：取 X 左下角的账号切换按钮 */
 function currentAccount() {
-  const button = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+  // 新前端去掉了 data-testid，左下角账号按钮只剩 aria-label「账号菜单」
+  const button =
+    document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]') ||
+    document.querySelector('button[aria-label*="账号菜单"], button[aria-label*="Account menu"]');
   const img = button && button.querySelector('img');
   const text = String((button && button.innerText) || '');
-  const handleMatch = text.match(/@([A-Za-z0-9_]+)/);
-  // 按钮文字是「昵称\n@handle」：取 @ 之前的第一行做昵称
-  const name = text.split('\n').map((line) => line.trim()).find((line) => line && !line.startsWith('@')) || '';
+  const altHandle = String((img && img.alt) || '').match(/^@([A-Za-z0-9_]+)$/);
+  const handleMatch = text.match(/@([A-Za-z0-9_]+)/) || altHandle;
+  // 按钮文字是「昵称\n@handle」：取 @ 之前的第一行做昵称；新前端有时只渲染头像，
+  // 此时用 img 的 alt（@handle）兜底，避免回复框左侧头像/昵称为空
+  const name =
+    text
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line && !line.startsWith('@')) || (altHandle ? altHandle[1] : '');
   return {
     avatar: (img && (img.currentSrc || img.src)) || '',
     handle: handleMatch ? handleMatch[1] : '',

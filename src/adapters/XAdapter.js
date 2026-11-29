@@ -7,11 +7,17 @@ import { logger } from '../utils/logger.js';
 //   article[data-testid="tweet"]、[data-testid="User-Name"]、[data-testid="tweetText"]、
 //   引用帖卡片为 [role="link"][tabindex="0"] 且同时含身份与内容节点。
 // 引用帖优先于外层主帖：点引用卡片要打开被引用的那条，而不是外层帖。
+//
+// 2026-11 X 换成 Vite/Relay 前端后，帖子的 data-testid 全部消失：
+// 容器只剩 <article>，正文是 [dir="auto"].whitespace-pre-wrap，作者/时间仍是普通链接。
+// 这里保留旧选择器，同时为新 DOM 加 fallback（按「article + status 链接 + 正文节点」识别帖子）。
 
 const X_DOMAINS = ['x.com', 'twitter.com'];
 // /{handle}/status/{id}，兼容 /i/web/status/{id} 这类内部路径
 const STATUS_PATTERN = /^\/(?:i\/web\/)?([^/?#]+)\/status\/(\d+)/i;
 const PROFILE_PATTERN = /^\/([A-Za-z0-9_]+)\/?$/;
+const TWEET_ARTICLE_SELECTOR = 'article[data-testid="tweet"], article';
+const TWEET_TEXT_SELECTOR = '[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap';
 
 export class XAdapter extends BaseAdapter {
   constructor() {
@@ -52,14 +58,17 @@ export class XAdapter extends BaseAdapter {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return null;
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return null;
-    const article = target.closest('article[data-testid="tweet"]');
-    if (!article) return null;
+    const clickedArticle = this.findArticle(target);
+    if (!clickedArticle) return null;
     // 嵌套的引用帖 article 由外层 article 统一处理，避免重复解析
-    if (!this.isTopLevelTweet(article)) return null;
+    const article = this.topLevelArticle(clickedArticle);
+    if (!article) return null;
     // 点赞/转发/收藏按钮、输入框、视频、图片灯箱等交互目标不拦截
     if (this.shouldSkipTarget(target)) return null;
 
-    const quoteScope = this.findClickedQuoteScope(article, target);
+    // 新前端引用帖直接是嵌套 <article>；旧前端是 role=link 的卡片 div
+    const nestedQuote = clickedArticle !== article ? clickedArticle : null;
+    const quoteScope = nestedQuote || this.findClickedQuoteScope(article, target);
     // 已经在详情页时保留 X 原生交互，只有点引用帖卡片才开弹窗
     if (this.isDetailPage() && !quoteScope) return null;
 
@@ -72,6 +81,33 @@ export class XAdapter extends BaseAdapter {
     return { url, title: this.titleOf(scope), element: article };
   }
 
+  /** 从点击目标向上找到「像帖子」的 article（新前端 article 也被非帖子内容复用） */
+  findArticle(target) {
+    const article = target.closest(TWEET_ARTICLE_SELECTOR);
+    return article && this.looksLikeTweet(article) ? article : null;
+  }
+
+  /** 新 DOM 没有 data-testid，用「帖子时间链接 + 正文/作者节点」判断是不是一条帖子 */
+  looksLikeTweet(article) {
+    if (!article) return false;
+    if (article.matches('article[data-testid="tweet"]')) return true;
+    return Boolean(
+      article.querySelector('a[href*="/status/"]') &&
+        (article.querySelector(TWEET_TEXT_SELECTOR) || article.querySelector('a[href^="/"]'))
+    );
+  }
+
+  /** 向上找到最外层帖子 article（引用帖的 article 嵌在外层里） */
+  topLevelArticle(article) {
+    let current = article;
+    for (let depth = 0; current && depth < 5; depth += 1) {
+      const parent = current.parentElement && current.parentElement.closest('article');
+      if (!parent) return current;
+      current = parent;
+    }
+    return current;
+  }
+
   /** 视觉增强：X 的列表是虚拟化 React 树，这里不做任何 DOM 改写，避免与其渲染冲突 */
   enhance() {
     return false;
@@ -81,15 +117,21 @@ export class XAdapter extends BaseAdapter {
 
   isTopLevelTweet(article) {
     try {
-      return !article.parentElement?.closest('article[data-testid="tweet"]');
+      return !article.parentElement?.closest(TWEET_ARTICLE_SELECTOR);
     } catch {
       return true;
     }
   }
 
   shouldSkipTarget(target) {
-    if (target.closest('button, input, textarea, select, [contenteditable="true"], video')) return true;
-    if (target.closest('[data-testid="tweetPhoto"]')) return true;
+    if (
+      target.closest(
+        'button, input, textarea, select, [contenteditable="true"], video, [role="button"], [data-slot="xds-button"]'
+      )
+    )
+      return true;
+    // 图片/视频交给 X 原生灯箱或内联播放器，不在列表里拦截
+    if (target.closest('img, [data-testid="tweetPhoto"], [data-testid="videoPlayer"]')) return true;
     const anchor = target.closest('a[href]');
     // 点了非帖子链接（用户主页/话题/外链等）时不拦截，保持原生行为
     return Boolean(anchor && !this.normalizePostUrl(anchor.getAttribute('href')));
@@ -115,11 +157,12 @@ export class XAdapter extends BaseAdapter {
 
   authorProfileHref(scope) {
     const userName = scope.querySelector('[data-testid="User-Name"]');
-    return (
-      [...(userName?.querySelectorAll('a[href]') || [])]
-        .map((a) => a.getAttribute('href'))
-        .find((href) => PROFILE_PATTERN.test(href || '')) || null
-    );
+    const links = [...(userName ? userName.querySelectorAll('a[href]') : scope.querySelectorAll('a[href]'))];
+    // 新 DOM 里作者的三个链接（头像/昵称/@handle）都是 /handle；优先取有可见文本的昵称链接，
+    // 避免把头像空链接或认证徽标 (/Square) 当成作者
+    const candidates = links.filter((a) => PROFILE_PATTERN.test(a.getAttribute('href') || ''));
+    const withText = candidates.find((a) => String(a.innerText || '').trim());
+    return (withText || candidates[0])?.getAttribute('href') || null;
   }
 
   statusLinks(scope) {
@@ -160,8 +203,21 @@ export class XAdapter extends BaseAdapter {
 
   titleOf(scope) {
     try {
-      const name = scope.querySelector('[data-testid="User-Name"]')?.innerText?.split('\n')?.[0]?.trim();
-      const text = scope.querySelector('[data-testid="tweetText"]')?.innerText?.trim();
+      let name = scope.querySelector('[data-testid="User-Name"]')?.innerText?.split('\n')?.[0]?.trim();
+      if (!name) {
+        const author = [...scope.querySelectorAll('a[href]')].find(
+          (a) => PROFILE_PATTERN.test(a.getAttribute('href') || '') && String(a.innerText || '').trim()
+        );
+        name = author ? String(author.innerText).trim().split('\n')[0] : '';
+      }
+      let text = scope.querySelector('[data-testid="tweetText"]')?.innerText?.trim();
+      if (!text) {
+        // 新 DOM 的正文没有 data-testid：取最长的 [dir=auto] 可见文本（作者名一般较短）
+        text = [...scope.querySelectorAll('[dir="auto"]')]
+          .map((node) => String(node.innerText || '').trim())
+          .filter((value) => value && value !== name)
+          .sort((a, b) => b.length - a.length)[0];
+      }
       if (name && text) return `${name}: ${text.slice(0, 60)}`;
       return name || (text ? text.slice(0, 60) : '') || 'X 帖子';
     } catch (err) {

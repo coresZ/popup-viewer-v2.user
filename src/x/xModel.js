@@ -59,7 +59,9 @@ export function postIdFromUrl(href, base = 'https://x.com/') {
 export function unwrapResult(value) {
   let current = value && typeof value === 'object' ? value : null;
   for (let index = 0; current && index < MAX_UNWRAP_HOPS; index += 1) {
-    if (current.legacy && current.rest_id) return current;
+    // 2026-11 起 X 的响应可能只有 details/core、没有 legacy（新 schema），
+    // 仍要认成完整 tweet，否则整条帖子会被当成「取不到」。
+    if (current.rest_id && (current.legacy || current.details || current.core)) return current;
     if (current.tweet && typeof current.tweet === 'object') {
       current = current.tweet;
       continue;
@@ -161,7 +163,10 @@ function selectMp4(variants, targetBitrate = 1200000) {
 
 /** 提取媒体（图片 / 视频 / GIF），图片与视频海报都保留，供渲染层使用 */
 function mediaItems(tweet, legacy) {
-  const modern = Array.isArray(tweet.media) ? tweet.media : (tweet.media && (tweet.media.all || tweet.media.media)) || [];
+  const modern = firstNonEmptyList(
+    Array.isArray(tweet.media_entities2) ? tweet.media_entities2 : [],
+    Array.isArray(tweet.media) ? tweet.media : (tweet.media && (tweet.media.all || tweet.media.media)) || []
+  );
   const list = mediaListOf(legacy, modern);
   const items = [];
   for (const raw of list) {
@@ -216,6 +221,8 @@ function articleResult(tweet) {
     (tweet.article && tweet.article.result) ||
     (tweet.article_results && tweet.article_results.result) ||
     tweet.article ||
+    (tweet.details && tweet.details.article) ||
+    (tweet.details && tweet.details.article_results && tweet.details.article_results.result) ||
     null;
   for (let index = 0; current && index < 5; index += 1) {
     // 判定「这就是长文主体」：标题/摘要/封面之外，只有正文块（content_state / plain_text）也算，
@@ -494,17 +501,89 @@ function quotedModel(tweet) {
   return quoted ? liteModel(quoted, false) : null;
 }
 
+/** 取第一个非空数组（空数组是真值，不能用 `||` 串联） */
+function firstNonEmptyList(...values) {
+  for (const value of values) {
+    if (Array.isArray(value) && value.length > 0) return value;
+  }
+  return [];
+}
+
+/** 新 schema 的实体分散在 url_entities / mention_entities / details.hashtag_entities 等字段里 */
+function entitySetOf(tweet, legacy) {
+  const base = (legacy && legacy.entities) || {};
+  const details = (tweet && tweet.details) || {};
+  return {
+    urls: firstNonEmptyList(tweet && tweet.url_entities, base.urls),
+    user_mentions: firstNonEmptyList(tweet && tweet.mention_entities, base.user_mentions),
+    hashtags: firstNonEmptyList(details.hashtag_entities, base.hashtags),
+    symbols: firstNonEmptyList(details.cashtag_entities, base.symbols),
+    // 新 schema 的 legacy.entities.media 只剩 expanded_url，完整媒体在 media_entities2：
+    // 必须优先取后者，否则视频/图片会被当成没有地址的空项丢掉
+    media: firstNonEmptyList((tweet && tweet.media_entities2) || [], base.media)
+  };
+}
+
+/**
+ * 2026-11 起 X 的 GraphQL 响应换了 schema：正文/时间/计数/媒体从 `legacy` 挪到
+ * `details` / `counts` / `media_entities2`，回复关系在 `reply_to_results`。
+ * 这里统一折算回旧的 `legacy` 形状，后续解析（实体区间、显示窗口、媒体、计数）不必分叉。
+ */
+function normalizedLegacy(tweet) {
+  const legacy = (tweet && tweet.legacy) || {};
+  const details = (tweet && tweet.details) || {};
+  const counts = (tweet && tweet.counts) || {};
+  const entities = entitySetOf(tweet, legacy);
+  const media = firstNonEmptyList(
+    (tweet && tweet.media_entities2) || [],
+    entities.media,
+    legacy.extended_entities && legacy.extended_entities.media
+  );
+  const replyTo = tweet && tweet.reply_to_results && tweet.reply_to_results.rest_id;
+  const pick = (legacyKey, countKey) => (legacy[legacyKey] !== undefined ? legacy[legacyKey] : counts[countKey]);
+  return {
+    ...legacy,
+    full_text: details.full_text !== undefined ? details.full_text : legacy.full_text,
+    // 回复帖会跳过开头 @提及：新 schema 把窗口放在 details.display_text_range
+    display_text_range: details.display_text_range !== undefined ? details.display_text_range : legacy.display_text_range,
+    created_at:
+      legacy.created_at ||
+      (details.created_at_ms !== undefined && details.created_at_ms !== null
+        ? new Date(Number(details.created_at_ms)).toISOString()
+        : ''),
+    in_reply_to_status_id_str:
+      legacy.in_reply_to_status_id_str || (replyTo !== undefined && replyTo !== null ? String(replyTo) : ''),
+    conversation_id_str: legacy.conversation_id_str || details.conversation_id_str || '',
+    reply_count: pick('reply_count', 'reply_count'),
+    favorite_count: pick('favorite_count', 'favorite_count'),
+    retweet_count: pick('retweet_count', 'retweet_count'),
+    quote_count: pick('quote_count', 'quote_count'),
+    bookmark_count: pick('bookmark_count', 'bookmark_count'),
+    truncated: legacy.truncated !== undefined ? legacy.truncated : details.truncated,
+    favorited: legacy.favorited !== undefined ? legacy.favorited : tweet && tweet.favorited,
+    retweeted: legacy.retweeted !== undefined ? legacy.retweeted : tweet && tweet.retweeted,
+    bookmarked: legacy.bookmarked !== undefined ? legacy.bookmarked : tweet && tweet.bookmarked,
+    entities,
+    extended_entities: { ...(legacy.extended_entities || {}), media }
+  };
+}
+
 function liteModel(node, withQuote = true) {
   const tweet = unwrapResult(node);
   if (!tweet) return null;
-  const legacy = tweet.legacy || {};
+  const legacy = normalizedLegacy(tweet);
   const user = unwrapUser(tweet.core && tweet.core.user_results) || unwrapUser(tweet.user_results);
   const userLegacy = (user && user.legacy) || {};
   const userCore = (user && user.core) || {};
   const perspectives = (user && user.relationship_perspectives) || {};
   const counts = (user && user.relationship_counts) || {};
   const bio = (user && user.profile_bio) || {};
-  const noteText = tweet.note_tweet && tweet.note_tweet.note_tweet_results && tweet.note_tweet.note_tweet_results.result;
+  const verification = (user && user.verification) || {};
+  const noteText =
+    (tweet.note_tweet && tweet.note_tweet.note_tweet_results && tweet.note_tweet.note_tweet_results.result) ||
+    (tweet.note_tweet_results && tweet.note_tweet_results.result) ||
+    (tweet.details && tweet.details.note_tweet && tweet.details.note_tweet.result) ||
+    null;
   const media = mediaItems(tweet, legacy);
   // 长贴（note tweet）的实体在 entity_set 里，普通帖在 legacy.entities。
   // 两者必须与各自对应的正文配对，否则索引会错位。
@@ -530,7 +609,8 @@ function liteModel(node, withQuote = true) {
     // @提及 / #话题 / $代码 / 链接的可渲染区间（含码点→UTF-16 偏移换算与显示窗口裁剪）
     entities: entityRanges(entitySet, fullText, window_),
     // 是否已拿到全文；needsExpand 表示需要「显示更多」补全（供渲染层出按钮）
-    hasFullText: usingNoteText,
+    // 新 schema 的 details.full_text 在 TweetResultByRestId 补全响应里就是全文
+    hasFullText: usingNoteText || Boolean(tweet.details && String(tweet.details.full_text || '').trim()),
     needsExpand: truncated && !usingNoteText,
     createdAt: String(legacy.created_at || ''),
     author: {
@@ -541,7 +621,9 @@ function liteModel(node, withQuote = true) {
       avatar: String(
         userLegacy.profile_image_url_https || (user && user.avatar && user.avatar.image_url) || ''
       ).replace('_normal.', '_200x200.'),
-      verified: Boolean(user && (user.is_blue_verified || userLegacy.verified)),
+      verified: Boolean(
+        user && (user.is_blue_verified || userLegacy.verified || (verification && verification.is_blue_verified))
+      ),
       // 资料卡所需字段
       description: String(userLegacy.description || userCore.description || bio.description || ''),
       followers: numberValue(userLegacy.followers_count !== undefined ? userLegacy.followers_count : counts.followers_count !== undefined ? counts.followers_count : counts.followers),
