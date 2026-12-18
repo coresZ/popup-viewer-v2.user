@@ -261,10 +261,28 @@ function findOperation(win, operationName) {
   const template = captured.templates.get(operationName);
   if (template) {
     const match = String(template.url || '').match(GRAPHQL_PATH);
-    if (match) return { queryId: match[1], template, relay: true };
+    if (match) return { queryId: match[1], template, relay: true, variables: templateVariables(template) };
   }
 
   operationCache.set(operationName, { found: null, at: Date.now() });
+  return null;
+}
+
+/** 从捕获的请求模板里恢复它当时带的 variables（GET 在 query，POST 在 JSON body） */
+export function templateVariables(template) {
+  if (!template) return null;
+  try {
+    const url = new URL(template.url || '', 'https://x.com');
+    const raw = url.searchParams.get('variables');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (err) {}
+  try {
+    const body = JSON.parse(template.body || '');
+    if (body && body.variables && typeof body.variables === 'object') return body.variables;
+  } catch (err) {}
   return null;
 }
 
@@ -498,10 +516,14 @@ function decodeJsString(raw) {
   });
 }
 
-/** 遍历 HTML 里所有 `kind:"Result.Ok",value:"<转义 JSON>"` 的内嵌响应 */
+/**
+ * 遍历 HTML 里所有成功的内嵌响应（value 是转义后的 JSON）。
+ * 2026-12 起 X 的 TurboStream 序列化把旧写法 kind:"Result.Ok" 换成了数字 kind:0；
+ * 两种都要认，否则 status 页 SSR 里明明有 TweetDetail 数据也取不出来。
+ */
 function* resultOkPayloads(html) {
   const text = String(html || '');
-  const re = /kind:"Result\.Ok",value:"((?:\\.|[^"\\])*)"/g;
+  const re = /kind:(?:0|"Result\.Ok"),value:"((?:\\.|[^"\\])*)"/g;
   let match;
   while ((match = re.exec(text))) {
     const decoded = decodeJsString(match[1]);

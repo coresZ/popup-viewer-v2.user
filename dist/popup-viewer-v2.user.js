@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          页内弹窗打开新帖
 // @namespace     http://tampermonkey.net/
-// @version       2.3.9
+// @version       2.5.1
 // @description   点击论坛帖子链接，在弹窗中加载内容 (插件化架构 V2)
 // @author        cores
 // @include       *://*/*
@@ -49,7 +49,7 @@
     if (!DEBUG) return;
     try {
       var d = document.createElement("div");
-      d.textContent = "[PV2] boot v" + (true ? "2.3.9" : "?");
+      d.textContent = "[PV2] boot v" + (true ? "2.5.1" : "?");
       d.style.cssText = "position:fixed;top:12px;left:12px;z-index:2147483647;background:#7c3aed;color:#fff;padding:6px 12px;font-size:12px;border-radius:6px;font-family:sans-serif";
       (document.body || document.documentElement).appendChild(d);
     } catch (e) {
@@ -9289,9 +9289,27 @@ article.pv-x-post[data-reply-target='true'] {
     const template = captured.templates.get(operationName);
     if (template) {
       const match = String(template.url || "").match(GRAPHQL_PATH);
-      if (match) return { queryId: match[1], template, relay: true };
+      if (match) return { queryId: match[1], template, relay: true, variables: templateVariables(template) };
     }
     operationCache.set(operationName, { found: null, at: Date.now() });
+    return null;
+  }
+  function templateVariables(template) {
+    if (!template) return null;
+    try {
+      const url = new URL(template.url || "", "https://x.com");
+      const raw = url.searchParams.get("variables");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch (err) {
+    }
+    try {
+      const body = JSON.parse(template.body || "");
+      if (body && body.variables && typeof body.variables === "object") return body.variables;
+    } catch (err) {
+    }
     return null;
   }
   function findTransactionIdFunction(win) {
@@ -9488,7 +9506,7 @@ article.pv-x-post[data-reply-target='true'] {
   }
   function* resultOkPayloads(html) {
     const text = String(html || "");
-    const re = /kind:"Result\.Ok",value:"((?:\\.|[^"\\])*)"/g;
+    const re = /kind:(?:0|"Result\.Ok"),value:"((?:\\.|[^"\\])*)"/g;
     let match;
     while (match = re.exec(text)) {
       const decoded = decodeJsString(match[1]);

@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import {
   extractThreadPayload,
   extractTweetResultPayload,
-  extractRelayOperation
+  extractRelayOperation,
+  templateVariables
 } from '../src/x/xBridge.js';
 
 let passed = 0;
@@ -49,6 +50,15 @@ const html = [
   '</script></head><body></body></html>'
 ].join('');
 
+// 2026-12 起 TurboStream 的 Result.Ok 改成数字 kind:0
+const numericHtml = [
+  '<html><head><script>',
+  '$R[1]={kind:0,value:"' + jsStringBody(articleJson) + '"}',
+  '</script><script>',
+  '$R[2]={kind:0,value:"' + jsStringBody(threadJson) + '"}',
+  '</script></head></html>'
+].join('');
+
 console.log('xBridge');
 
 check('从 SSR 内嵌响应里取出 TweetDetail（含转义 JSON）', () => {
@@ -71,6 +81,11 @@ check('从 dehydrated key 里取出 queryId 与变量模板', () => {
   assert.equal(operation.variables.withFocalTweet, true);
 });
 
+check('2026-12 新序列化：数字 kind:0 的 SSR 内嵌响应也能取出', () => {
+  assert.ok(extractThreadPayload(numericHtml)?.data?.threaded_conversation_with_injections_v2);
+  assert.equal(extractTweetResultPayload(numericHtml)?.data?.tweet_result_by_rest_id?.rest_id, '20');
+});
+
 check('不匹配的 operation 名 / 空 HTML 返回 null', () => {
   assert.equal(extractRelayOperation(html, 'HomeTimeline'), null);
   assert.equal(extractThreadPayload(''), null);
@@ -80,6 +95,17 @@ check('不匹配的 operation 名 / 空 HTML 返回 null', () => {
 check('内联 JSON 损坏时不抛错', () => {
   const broken = '<script>kind:"Result.Ok",value:"{\\"data\\":"</script>';
   assert.equal(extractThreadPayload(broken), null);
+});
+
+check('从捕获模板的 GET query / POST body 里恢复 variables', () => {
+  const getVars = templateVariables({
+    url: 'https://x.com/i/api/graphql/abc/TweetDetail?variables=' + encodeURIComponent(JSON.stringify({ withFocalTweet: true })),
+    method: 'GET'
+  });
+  assert.equal(getVars.withFocalTweet, true);
+  const postVars = templateVariables({ url: 'https://x.com/i/api/graphql/abc/X', body: JSON.stringify({ variables: { tweet_id: '1' } }) });
+  assert.equal(postVars.tweet_id, '1');
+  assert.equal(templateVariables({ url: 'x', body: 'not json' }), null);
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ', some failed' : ''}`);

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.5.1] - 2026-12-18
+
+### Fixed
+
+- **X 改版后点击帖子显示「must be defined」**：2026-12 X 的 TurboStream 把 SSR 内嵌响应的成功标记从 `kind:"Result.Ok"` 改成数字 `kind:0`，`resultOkPayloads` 认不出来导致 `readThreadFromSsr` 返回 null，进而回退到 GraphQL；用捕获的 `TweetDetail` 模板拼出的旧变量缺 `withFocalTweet` 等新必需变量，X 返回 422 `GRAPHQL_VALIDATION_FAILED: must be defined (path: variable.withFocalTweet)`。现在同时识别数字 `kind:0`，并从捕获模板的 GET query / POST body 恢复完整变量（`templateVariables`）再合并
+
 ## [2.3.9] - 2026-11-29
 
 ### Fixed
